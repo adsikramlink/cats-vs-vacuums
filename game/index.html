@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cats vs Vacuums — Kitchen Table Tactics</title>
+<style>
+  html, body { margin: 0; background: #2b1608; color: #f3e9d2; font-family: Georgia, serif; }
+  canvas { display: block; margin: 0 auto; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+'use strict';
+// Cats vs Vacuums — a three-mission turn-based tactics game on a kitchen table.
+// Four cats defend the fish bowl against the household appliances. Everything is
+// drawn with canvas shapes and emoji, every sound is a WebAudio blip, and the
+// page makes no network request, so it plays offline from this one file.
+//
+// Tactics on the tablecloth:
+//   yarn balls and milk saucers give cover (-3 damage taken)
+//   cookbook stacks extend a ranged unit's range by 1
+//   the sink blocks movement entirely
+//   catnip splashes every appliance next to the target
+//   warm milk heals an ally, and standing on a saucer heals at turn start
+//   a defender who survives and has the attacker in range counterattacks
+//     for half damage, so charging a Mega-Vac head-on has a price
+// Press T to paint every tile the appliances can reach and hit next turn.
+
+const cv = document.getElementById('c');
+const x = cv.getContext('2d');
+const W = 1280, H = 720;          // canvas size
+const GW = 10, GH = 8;            // grid size in tiles
+const T = 64;                     // tile size in pixels
+const OX = 300, OY = 110;         // grid origin on the canvas
+
+// --- tiny synth -------------------------------------------------------------
+let AC = null, muted = false;
+function beep(freq, dur = 0.12, type = 'sine', vol = 0.12) {
+  if (muted) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const osc = AC.createOscillator(), gain = AC.createGain();
+    osc.type = type;
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(vol, AC.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + dur);
+    osc.connect(gain).connect(AC.destination);
+    osc.start();
+    osc.stop(AC.currentTime + dur);
+  } catch (e) { /* audio is decoration; never break the game for it */ }
+}
+function jingle(notes, step = 110) {
+  notes.forEach((n, i) => setTimeout(() => beep(n, 0.18, 'triangle', 0.14), i * step));
+}
+
+// --- the table --------------------------------------------------------------
+// terrain codes: 0 tablecloth, 1 yarn ball (cover), 2 cookbooks (range +1),
+// 3 sink (blocked), 4 milk saucer (cover + heals its occupant each turn)
+const MAPS = [
+  { name: 'Mission 1 — Breakfast Ambush', par: 6,
+    map: ['..........',
+          '.ff....ff.',
+          '..f.~~..h.',
+          '....~~....',
+          '.h..~~.ff.',
+          '....~~....',
+          '.ff....h..',
+          '..........'],
+    foes: [['raider', 8, 1], ['raider', 8, 6], ['archer', 9, 3]] },
+  { name: 'Mission 2 — The Milk Saucer Stand', par: 7,
+    map: ['..f....f..',
+          '.f..hh..f.',
+          '....FF....',
+          '.~~.FF.~~.',
+          '....FF....',
+          '.f..hh..f.',
+          '..f....f..',
+          '..........'],
+    foes: [['raider', 8, 0], ['brute', 9, 3], ['archer', 9, 1], ['archer', 9, 6]] },
+  { name: 'Mission 3 — Roomba Uprising', par: 8,
+    map: ['.f..~~..f.',
+          '....~~....',
+          '.h..~~..h.',
+          '..f.FF.f..',
+          '..f.FF.f..',
+          '.h..~~..h.',
+          '....~~....',
+          '.f..~~..f.'],
+    foes: [['brute', 9, 2], ['brute', 9, 5], ['archer', 8, 0], ['archer', 8, 7], ['raider', 7, 3]] },
+];
+
+const TYPES = {
+  knight:  { hp: 26, move: 3, rng: 1, dmg: 9,  icon: '🐱', col: '#ffd166', label: 'Sir Whiskers',    blurb: 'swats hard, takes hits' },
+  archer:  { hp: 16, move: 3, rng: 3, dmg: 7,  icon: '🫛', col: '#8ecae6', label: 'Pea-Shooter Cat', blurb: 'peas from across the table' },
+  mage:    { hp: 14, move: 2, rng: 2, dmg: 11, icon: '🌿', col: '#c77dff', label: 'Catnip Wizard',   blurb: 'catnip splashes neighbours', aoe: true },
+  cleric:  { hp: 18, move: 3, rng: 2, dmg: 0,  icon: '🥛', col: '#95d5b2', label: 'Milk Nurse',      blurb: 'warm milk, no violence', heal: 10 },
+  raider:  { hp: 18, move: 4, rng: 1, dmg: 7,  icon: '🤖', col: '#ef476f', label: 'Roomba',          blurb: 'fast and bump-happy' },
+  archerF: { hp: 14, move: 3, rng: 3, dmg: 6,  icon: '🍞', col: '#f4845f', label: 'Toaster',         blurb: 'launches toast at range' },
+  brute:   { hp: 34, move: 2, rng: 1, dmg: 12, icon: '🌀', col: '#d90429', label: 'Mega-Vac',        blurb: 'slow, enormous suction' },
+};
+const CAT_ORDER = ['knight', 'archer', 'mage', 'cleric'];
+const CAT_START = [[1, 2], [0, 4], [1, 5], [0, 2]];
+
+// --- state ------------------------------------------------------------------
+let mission = 0, units = [], sel = null, hover = null;
+let phase = 'title';              // title | play | enemy | over
+let turn = 1, msg = '', floats = [], anim = 0;
+let over = false, won = false, showThreat = false;
+let undoPos = null;               // where the selected cat stood before moving
+let campaignStars = [0, 0, 0];
+
+function terrain(gx, gy) {
+  const c = MAPS[mission].map[gy][gx];
+  return c === 'f' ? 1 : c === 'h' ? 2 : c === '~' ? 3 : c === 'F' ? 4 : 0;
+}
+function unitAt(gx, gy) { return units.find(u => u.hp > 0 && u.gx === gx && u.gy === gy); }
+function dist(a, b) { return Math.abs(a.gx - b.gx) + Math.abs(a.gy - b.gy); }
+function mk(type, gx, gy, ally) {
+  const b = TYPES[type];
+  return { t: type, gx, gy, ally, hp: b.hp, maxhp: b.hp, moved: false, acted: false };
+}
+
+function start(m) {
+  mission = m;
+  turn = 1;
+  over = false;
+  won = false;
+  sel = null;
+  undoPos = null;
+  phase = 'play';
+  units = CAT_ORDER.map((t, i) => mk(t, CAT_START[i][0], CAT_START[i][1], true));
+  for (const [t, gx, gy] of MAPS[m].foes) {
+    units.push(mk(t === 'archer' ? 'archerF' : t, gx, gy, false));
+  }
+  msg = MAPS[m].name + ' — click a cat, gold tiles are its move. T shows danger.';
+}
+
+// --- movement and ranges ----------------------------------------------------
+// Breadth-first flood of the tiles a unit can end its move on. Enemies block
+// the path; allies may be passed through but not landed on (checked on click).
+function reach(u) {
+  const seen = new Map([[u.gx + ',' + u.gy, 0]]);
+  const queue = [[u.gx, u.gy, 0]];
+  while (queue.length) {
+    const [cx, cy, d] = queue.shift();
+    if (d >= TYPES[u.t].move) continue;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = cx + dx, ny = cy + dy, key = nx + ',' + ny;
+      if (nx < 0 || ny < 0 || nx >= GW || ny >= GH) continue;
+      if (seen.has(key) || terrain(nx, ny) === 3) continue;
+      const occ = unitAt(nx, ny);
+      if (occ && occ.ally !== u.ally) continue;
+      seen.set(key, d + 1);
+      queue.push([nx, ny, d + 1]);
+    }
+  }
+  return seen;
+}
+// Cookbooks only help a unit that already fights at range.
+function rngOf(u) {
+  const base = TYPES[u.t].rng;
+  return base + (base > 1 && terrain(u.gx, u.gy) === 2 ? 1 : 0);
+}
+function targets(u) {
+  if (!TYPES[u.t].dmg) return [];           // the Milk Nurse never attacks
+  return units.filter(v => v.hp > 0 && v.ally !== u.ally && dist(u, v) <= rngOf(u));
+}
+function heals(u) {
+  if (!TYPES[u.t].heal) return [];
+  return units.filter(v => v.hp > 0 && v.ally && v.hp < v.maxhp && dist(u, v) <= rngOf(u));
+}
+// Every tile some appliance could move to and then hit: the danger paint.
+function threatTiles() {
+  const danger = new Set();
+  for (const foe of units) {
+    if (foe.ally || foe.hp <= 0) continue;
+    const range = TYPES[foe.t].rng;
+    for (const key of reach(foe).keys()) {
+      const [gx, gy] = key.split(',').map(Number);
+      if (unitAt(gx, gy) && !(gx === foe.gx && gy === foe.gy)) continue;
+      for (let dx = -range; dx <= range; dx++) {
+        for (let dy = -(range - Math.abs(dx)); dy <= range - Math.abs(dx); dy++) {
+          const tx = gx + dx, ty = gy + dy;
+          if (tx >= 0 && ty >= 0 && tx < GW && ty < GH) danger.add(tx + ',' + ty);
+        }
+      }
+    }
+  }
+  return danger;
+}
+
+// --- combat -----------------------------------------------------------------
+function coverAt(u) { const tr = terrain(u.gx, u.gy); return tr === 1 || tr === 4; }
+// The forecast the player sees before committing: damage rolls -1..+2 around
+// the printed number, cover shaves 3, and a survivor in range hits back.
+function forecast(a, b) {
+  const cover = coverAt(b) ? 3 : 0;
+  const lo = Math.max(1, TYPES[a.t].dmg - 1 - cover);
+  const hi = Math.max(1, TYPES[a.t].dmg + 2 - cover);
+  const counter = b.hp > lo && TYPES[b.t].dmg > 0 && dist(a, b) <= rngOf(b);
+  return { lo, hi, cover: cover > 0, counter, lethal: lo >= b.hp };
+}
+function floatText(gx, gy, txt, col) { floats.push({ gx, gy, txt, col, t: 0 }); }
+
+function strike(a, b, isCounter = false) {
+  const cover = coverAt(b);
+  let dmg = TYPES[a.t].dmg + Math.floor(Math.random() * 4) - 1 - (cover ? 3 : 0);
+  if (isCounter) dmg = Math.ceil(dmg / 2);
+  dmg = Math.max(1, dmg);
+  b.hp -= dmg;
+  floatText(b.gx, b.gy, (isCounter ? '↩ -' : '-') + dmg + (cover ? ' cover' : ''),
+            isCounter ? '#ffd166' : '#ff8fa3');
+  beep(cover ? 220 : 160, 0.15, 'sawtooth', 0.15);
+  if (TYPES[a.t].aoe && !isCounter) {
+    for (const v of units) {
+      if (v.hp > 0 && v !== b && v.ally !== a.ally && dist(v, b) === 1) {
+        v.hp -= 4;
+        floatText(v.gx, v.gy, '-4 splash', '#c77dff');
+        if (v.hp <= 0) { v.hp = 0; floatText(v.gx, v.gy, 'KO!', '#ffd166'); }
+      }
+    }
+  }
+  if (b.hp <= 0) {
+    b.hp = 0;
+    floatText(b.gx, b.gy, 'KO!', '#ffd166');
+    beep(90, 0.3, 'square', 0.15);
+    return;                                   // the dead do not counterattack
+  }
+  if (!isCounter && TYPES[b.t].dmg > 0 && dist(a, b) <= rngOf(b)) {
+    setTimeout(() => { if (a.hp > 0 && b.hp > 0) { strike(b, a, true); checkEnd(); } }, 260);
+  }
+}
+
+function starsFor(turns, par) { return turns <= par ? 3 : turns <= par + 3 ? 2 : 1; }
+function checkEnd() {
+  if (over) return;
+  if (units.every(u => u.ally || u.hp <= 0)) {
+    over = true; won = true; phase = 'over';
+    campaignStars[mission] = Math.max(campaignStars[mission], starsFor(turn, MAPS[mission].par));
+    jingle([523, 659, 784, 1047]);
+  } else if (units.every(u => !u.ally || u.hp <= 0)) {
+    over = true; won = false; phase = 'over';
+    jingle([392, 330, 262], 160);
+  }
+}
+
+// --- appliance AI -----------------------------------------------------------
+// Each appliance: shoot if it can, else walk to the tile that gets it closest
+// to a cat (preferring cover and a tile it can shoot from), then shoot.
+// Target choice prefers a kill, then the frailest cat, with a grudge against
+// the Milk Nurse, who undoes its work.
+function pickTarget(foe) {
+  const ts = targets(foe);
+  if (!ts.length) return null;
+  const score = v => (v.hp <= TYPES[foe.t].dmg ? 1000 : 0)
+                   + (TYPES[v.t].heal ? 60 : 0)
+                   + (TYPES[v.t].aoe ? 30 : 0)
+                   - v.hp;
+  return ts.sort((a, b) => score(b) - score(a))[0];
+}
+function enemyTurn() {
+  phase = 'enemy';
+  sel = null;
+  undoPos = null;
+  msg = 'The appliances move…';
+  const foes = units.filter(u => !u.ally && u.hp > 0);
+  let i = 0;
+  const step = () => {
+    if (over) return;
+    if (i >= foes.length) {
+      turn++;
+      for (const u of units) {
+        u.moved = u.acted = false;
+        if (u.hp > 0 && terrain(u.gx, u.gy) === 4) {
+          u.hp = Math.min(u.maxhp, u.hp + 4);   // a saucer of milk at dawn
+        }
+      }
+      phase = 'play';
+      sel = null;
+      msg = 'Turn ' + turn + ' — your move. TAB picks the next cat.';
+      checkEnd();
+      return;
+    }
+    const foe = foes[i++];
+    if (foe.hp <= 0) return step();
+    if (!pickTarget(foe)) {
+      const cats = units.filter(u => u.ally && u.hp > 0);
+      let best = null, bestScore = Infinity;
+      for (const [key, d] of reach(foe)) {
+        const [gx, gy] = key.split(',').map(Number);
+        if (unitAt(gx, gy) && !(gx === foe.gx && gy === foe.gy)) continue;
+        const near = Math.min(...cats.map(c => Math.abs(c.gx - gx) + Math.abs(c.gy - gy)));
+        const canShoot = near <= TYPES[foe.t].rng ? -6 : 0;
+        const coverBonus = (terrain(gx, gy) === 1 || terrain(gx, gy) === 4) ? -2 : 0;
+        const s = near * 10 + d + canShoot + coverBonus;
+        if (s < bestScore) { bestScore = s; best = [gx, gy]; }
+      }
+      if (best) { foe.gx = best[0]; foe.gy = best[1]; }
+    }
+    const victim = pickTarget(foe);
+    if (victim) strike(foe, victim);
+    checkEnd();
+    if (!over) setTimeout(step, 480);
+  };
+  setTimeout(step, 480);
+}
+
+// --- player actions ---------------------------------------------------------
+function finishUnit(u) {
+  u.acted = true;
+  u.moved = true;
+  if (sel === u) sel = null;
+  undoPos = null;
+  if (phase === 'play' && units.filter(c => c.ally && c.hp > 0).every(c => c.acted)) {
+    msg = 'Every cat has acted — END TURN (SPACE) when ready.';
+  }
+}
+function nextCat() {
+  const ready = units.filter(u => u.ally && u.hp > 0 && !u.acted);
+  if (!ready.length) return;
+  const idx = sel ? ready.indexOf(sel) : -1;
+  sel = ready[(idx + 1) % ready.length];
+  undoPos = null;
+  beep(440, 0.06);
+}
+function advanceFromOver() {
+  if (won && mission < 2) start(mission + 1);
+  else if (!won) start(mission);              // defeat retries the mission
+  else phase = 'title';                       // campaign cleared
+}
+
+function canvasPos(e) {
+  const r = cv.getBoundingClientRect();
+  return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
+}
+cv.addEventListener('mousemove', e => {
+  const [mx, my] = canvasPos(e);
+  const gx = Math.floor((mx - OX) / T), gy = Math.floor((my - OY) / T);
+  hover = (gx >= 0 && gy >= 0 && gx < GW && gy < GH) ? [gx, gy] : null;
+});
+cv.addEventListener('click', e => {
+  const [mx, my] = canvasPos(e);
+  if (phase === 'title') { start(0); beep(520); return; }
+  if (phase === 'over') { advanceFromOver(); return; }
+  if (phase !== 'play') return;
+  if (mx > 1050 && my > 600) { enemyTurn(); return; }          // END TURN button
+  if (mx > 970 && mx < 1050 && my > 600 && sel) { finishUnit(sel); return; }  // WAIT
+  const gx = Math.floor((mx - OX) / T), gy = Math.floor((my - OY) / T);
+  if (gx < 0 || gy < 0 || gx >= GW || gy >= GH) return;
+  const clicked = unitAt(gx, gy);
+  if (sel && !sel.acted) {
+    const t = targets(sel).find(v => v.gx === gx && v.gy === gy);
+    if (t) { strike(sel, t); finishUnit(sel); checkEnd(); return; }
+    const h = heals(sel).find(v => v.gx === gx && v.gy === gy);
+    if (h) {
+      h.hp = Math.min(h.maxhp, h.hp + TYPES[sel.t].heal);
+      floatText(gx, gy, '+' + TYPES[sel.t].heal + ' milk', '#95d5b2');
+      beep(880, 0.2);
+      finishUnit(sel);
+      return;
+    }
+  }
+  if (clicked && clicked.ally && !clicked.acted) {
+    sel = clicked;
+    undoPos = null;
+    beep(440, 0.06);
+    return;
+  }
+  if (sel && !sel.moved && !clicked && reach(sel).has(gx + ',' + gy)) {
+    undoPos = [sel.gx, sel.gy];
+    sel.gx = gx;
+    sel.gy = gy;
+    sel.moved = true;
+    beep(330, 0.08);
+    msg = targets(sel).length || heals(sel).length
+      ? TYPES[sel.t].label + ' can act — red ring attacks, green ring heals, W waits, U undoes the move.'
+      : TYPES[sel.t].label + ' has no target here — W to wait, U to undo the move.';
+    return;
+  }
+  sel = null;
+  undoPos = null;
+});
+addEventListener('keydown', e => {
+  if (e.code === 'KeyM') { muted = !muted; msg = muted ? 'Sound off.' : 'Sound on.'; return; }
+  if (phase === 'title') {
+    if (e.code === 'Digit1') start(0);
+    else if (e.code === 'Digit2') start(1);
+    else if (e.code === 'Digit3') start(2);
+    else if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); start(0); }
+    return;
+  }
+  if (phase === 'over') {
+    if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); advanceFromOver(); }
+    return;
+  }
+  if (phase !== 'play') return;
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); enemyTurn(); }
+  else if (e.code === 'Tab') { e.preventDefault(); nextCat(); }
+  else if (e.code === 'KeyT') { showThreat = !showThreat; beep(showThreat ? 700 : 350, 0.07); }
+  else if (e.code === 'KeyW' && sel) finishUnit(sel);
+  else if (e.code === 'KeyU' && sel && undoPos && !sel.acted) {
+    sel.gx = undoPos[0];
+    sel.gy = undoPos[1];
+    sel.moved = false;
+    undoPos = null;
+    beep(300, 0.08);
+  }
+  else if (e.code === 'KeyR') start(mission);
+});
+
+// --- drawing ----------------------------------------------------------------
+function tile(gx, gy) {
+  const px = OX + gx * T, py = OY + gy * T, tr = terrain(gx, gy);
+  const cloth = (gx + gy) % 2 ? '#f7e3c3' : '#e63946';
+  x.fillStyle = [cloth, '#e8b4d8', '#8a5a2b', '#4cc9f0', '#fff3b0'][tr];
+  x.fillRect(px, py, T - 2, T - 2);
+  x.font = '20px serif';
+  x.textAlign = 'center';
+  if (tr === 1) x.fillText('🧶', px + T / 2, py + 28);
+  if (tr === 2) x.fillText('📚', px + T / 2, py + 28);
+  if (tr === 3) x.fillText('🫧', px + T / 2, py + 30 + Math.sin(anim / 300 + gx) * 2);
+  if (tr === 4) x.fillText('🥛', px + T / 2, py + 28);
+}
+
+function drawUnit(u) {
+  const px = OX + u.gx * T + T / 2;
+  const py = OY + u.gy * T + T / 2 + (u.ally && !u.acted && phase === 'play'
+    ? Math.sin(anim / 240 + u.gx) * 2 : 0);
+  const b = TYPES[u.t];
+  x.beginPath();
+  x.arc(px, py, 24, 0, 7);
+  x.fillStyle = u.acted && u.ally ? '#555' : b.col;
+  x.fill();
+  x.lineWidth = sel === u ? 5 : 2;
+  x.strokeStyle = sel === u ? '#ffffff' : u.ally ? '#ffd166' : '#7f1d2d';
+  x.stroke();
+  x.fillStyle = '#1a1426';
+  x.font = 'bold 26px serif';
+  x.textAlign = 'center';
+  x.fillText(b.icon, px, py + 9);
+  x.fillStyle = 'rgba(0,0,0,0.65)';
+  x.fillRect(px - 24, py + 26, 48, 7);
+  x.fillStyle = u.hp / u.maxhp > 0.4 ? '#7fb069' : '#ef476f';
+  x.fillRect(px - 24, py + 26, 48 * Math.max(0, u.hp) / u.maxhp, 7);
+  x.fillStyle = '#ffffff';
+  x.font = 'bold 11px Georgia';
+  x.fillText(u.hp + '/' + u.maxhp, px, py + 24);
+}
+
+function sidePanel() {
+  x.fillStyle = 'rgba(0,0,0,0.4)';
+  x.fillRect(970, 110, 280, 470);
+  x.textAlign = 'left';
+  x.fillStyle = '#ffd166';
+  x.font = 'bold 20px Georgia';
+  x.fillText('CAT SQUAD', 990, 145);
+  x.font = '16px Georgia';
+  units.filter(u => u.ally).forEach((u, i) => {
+    x.fillStyle = u.hp > 0 ? '#f3e9d2' : '#777777';
+    x.fillText(TYPES[u.t].icon + ' ' + TYPES[u.t].label + '  ' +
+               Math.max(0, u.hp) + '/' + u.maxhp + (u.acted ? '  ✓' : ''), 990, 178 + i * 28);
+  });
+  x.fillStyle = '#ef476f';
+  x.font = 'bold 20px Georgia';
+  x.fillText('APPLIANCES', 990, 320);
+  x.font = '16px Georgia';
+  units.filter(u => !u.ally).forEach((u, i) => {
+    x.fillStyle = u.hp > 0 ? '#f3e9d2' : '#777777';
+    x.fillText(TYPES[u.t].icon + ' ' + TYPES[u.t].label + '  ' +
+               Math.max(0, u.hp) + '/' + u.maxhp, 990, 352 + i * 28);
+  });
+  x.fillStyle = '#f3e9d2';
+  x.font = '14px Georgia';
+  const hints = [
+    'Click cat → gold = move',
+    'red ring = attack · green = heal',
+    'TAB next cat · W wait · U undo',
+    'T danger tiles · R restart · M mute',
+    'Par ' + MAPS[mission].par + ' turns for ★★★',
+  ];
+  hints.forEach((h, i) => x.fillText(h, 990, 508 + i * 20));
+  // WAIT and END TURN buttons
+  x.fillStyle = sel ? '#95d5b2' : '#6b7a6e';
+  x.fillRect(970, 600, 76, 54);
+  x.fillStyle = '#1a1426';
+  x.font = 'bold 16px Georgia';
+  x.textAlign = 'center';
+  x.fillText('WAIT', 1008, 634);
+  x.fillStyle = phase === 'play' ? '#ffd166' : '#8a7a4d';
+  x.fillRect(1050, 600, 200, 54);
+  x.fillStyle = '#1a1426';
+  x.font = 'bold 20px Georgia';
+  x.fillText(phase === 'enemy' ? 'ENEMY TURN…' : 'END TURN ⏭', 1150, 634);
+}
+
+function forecastLine() {
+  if (!sel || !hover || phase !== 'play') return '';
+  const v = unitAt(hover[0], hover[1]);
+  if (!v || v.ally === sel.ally) return '';
+  if (!targets(sel).includes(v)) return TYPES[v.t].label + ' is out of ' + TYPES[sel.t].label + "'s range.";
+  const f = forecast(sel, v);
+  return TYPES[sel.t].label + ' → ' + TYPES[v.t].label + ': ' + f.lo + '–' + f.hi + ' damage' +
+         (f.cover ? ' (cover!)' : '') + (f.lethal ? ' — a certain KO!' : '') +
+         (f.counter ? ' · beware the counterattack' : ' · no counterattack');
+}
+
+function draw() {
+  requestAnimationFrame(draw);          // the loop never stops, title included
+  anim += 16;
+  const g = x.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#7a3b12');
+  g.addColorStop(1, '#2b1608');
+  x.fillStyle = g;
+  x.fillRect(0, 0, W, H);
+  x.fillStyle = '#ffd166';
+  x.font = 'bold 34px Georgia';
+  x.textAlign = 'left';
+  x.fillText('🐱 CATS vs VACUUMS 🤖', 36, 52);
+  x.fillStyle = '#f3e9d2';
+  x.font = '17px Georgia';
+  x.fillText(phase === 'title'
+    ? 'Defend the fish bowl! Kitchen-table tactics in three missions'
+    : MAPS[mission].name + '   ·   Turn ' + turn + (phase === 'enemy' ? '   ·   ENEMY TURN' : ''),
+    36, 82);
+
+  if (phase === 'title') {
+    x.textAlign = 'center';
+    const bob = Math.sin(anim / 300) * 6;
+    x.font = '64px serif';
+    x.fillText('🐱 🫛 🌿 🥛', W / 2 - 190, 215 + bob);
+    x.fillText('🤖 🍞 🌀', W / 2 + 230, 215 - bob);
+    x.fillStyle = '#f3e9d2';
+    x.font = '26px Georgia';
+    x.fillText('Sir Whiskers, Pea-Shooter, Catnip Wizard & Milk Nurse vs the appliances.', W / 2, 300);
+    x.font = '20px Georgia';
+    x.fillText('Yarn balls & saucers give cover · cookbooks extend range · the sink blocks movement', W / 2, 345);
+    x.fillText('Catnip splashes neighbours · milk heals · survivors counterattack · T paints the danger', W / 2, 378);
+    x.fillStyle = '#ffd166';
+    x.font = 'bold 30px Georgia';
+    x.fillText('CLICK or SPACE for Mission 1 — or press 1 · 2 · 3', W / 2, 455);
+    const total = campaignStars.reduce((a, b) => a + b, 0);
+    if (total) {
+      x.font = '22px Georgia';
+      x.fillText('Campaign stars so far: ' + '★'.repeat(total) + ' (' + total + '/9)', W / 2, 510);
+    }
+    return;
+  }
+
+  for (let gy = 0; gy < GH; gy++) for (let gx = 0; gx < GW; gx++) tile(gx, gy);
+
+  if (showThreat && phase === 'play') {
+    x.fillStyle = 'rgba(217,4,41,0.28)';
+    for (const key of threatTiles()) {
+      const [gx, gy] = key.split(',').map(Number);
+      x.fillRect(OX + gx * T + 2, OY + gy * T + 2, T - 6, T - 6);
+    }
+  }
+  if (sel && phase === 'play') {
+    if (!sel.moved) {
+      x.fillStyle = 'rgba(255,209,102,0.35)';
+      for (const key of reach(sel).keys()) {
+        const [gx, gy] = key.split(',').map(Number);
+        x.fillRect(OX + gx * T + 3, OY + gy * T + 3, T - 8, T - 8);
+      }
+    }
+    x.lineWidth = 4;
+    for (const v of targets(sel)) {
+      x.strokeStyle = '#ef476f';
+      x.strokeRect(OX + v.gx * T + 3, OY + v.gy * T + 3, T - 8, T - 8);
+    }
+    for (const v of heals(sel)) {
+      x.strokeStyle = '#95d5b2';
+      x.strokeRect(OX + v.gx * T + 3, OY + v.gy * T + 3, T - 8, T - 8);
+    }
+  }
+  if (hover && phase === 'play') {
+    x.strokeStyle = 'rgba(255,255,255,0.8)';
+    x.lineWidth = 2;
+    x.strokeRect(OX + hover[0] * T + 1, OY + hover[1] * T + 1, T - 4, T - 4);
+  }
+
+  for (const u of units) if (u.hp > 0) drawUnit(u);
+
+  floats = floats.filter(f => f.t < 60);
+  for (const f of floats) {
+    f.t++;
+    x.fillStyle = f.col;
+    x.font = 'bold 19px Georgia';
+    x.textAlign = 'center';
+    x.fillText(f.txt, OX + f.gx * T + T / 2, OY + f.gy * T - f.t * 0.7);
+  }
+
+  sidePanel();
+
+  x.fillStyle = '#f3e9d2';
+  x.font = '19px Georgia';
+  x.textAlign = 'left';
+  x.fillText(msg, 36, 680);
+  const fc = forecastLine();
+  if (fc) {
+    x.fillStyle = '#ffd166';
+    x.fillText(fc, 36, 650);
+  } else if (sel) {
+    const b = TYPES[sel.t];
+    x.fillText(b.label + ': move ' + b.move + ' · range ' + rngOf(sel) + ' · ' +
+               (b.dmg ? 'dmg ' + b.dmg : 'heal ' + b.heal) + ' — ' + b.blurb, 36, 650);
+  }
+
+  if (phase === 'over') {
+    x.fillStyle = 'rgba(0,0,0,0.72)';
+    x.fillRect(0, 0, W, H);
+    x.textAlign = 'center';
+    x.fillStyle = won ? '#ffd166' : '#ef476f';
+    x.font = 'bold 56px Georgia';
+    x.fillText(won ? (mission < 2 ? 'MISSION CLEAR!' : 'THE FISH BOWL IS SAFE! 🐟🏆') : 'DEFEAT',
+               W / 2, 300);
+    if (won) {
+      const stars = starsFor(turn, MAPS[mission].par);
+      x.font = '48px Georgia';
+      x.fillText('★'.repeat(stars) + '☆'.repeat(3 - stars), W / 2, 365);
+    }
+    x.fillStyle = '#f3e9d2';
+    x.font = '24px Georgia';
+    x.fillText((won ? 'Cleared in ' + turn + ' turns (par ' + MAPS[mission].par + ')'
+                    : 'The appliances rule the table… this time') +
+               ' · Click / SPACE ' + (won ? (mission < 2 ? 'for the next mission' : 'for the title') : 'to retry'),
+               W / 2, 425);
+  }
+}
+
+// Screenshot staging: ?shot=play and ?shot=end pose the board for the cover
+// images; ordinary play never passes the parameter.
+const shot = new URLSearchParams(location.search).get('shot');
+if (shot === 'play' || shot === 'end') {
+  start(shot === 'end' ? 2 : 0);
+  if (shot === 'play') {
+    const knight = units[0];
+    knight.gx = 5; knight.gy = 2;
+    units[4].gx = 6; units[4].gy = 2; units[4].hp = 9;
+    sel = knight;
+    hover = [6, 2];
+    showThreat = true;
+    floatText(6, 2, '-9', '#ff8fa3');
+    floats[0].t = 10;
+    msg = 'Sir Whiskers swats the Roomba — red ring = attack, pink tiles = danger (T)!';
+  }
+  if (shot === 'end') {
+    for (const u of units) if (!u.ally) u.hp = 0;
+    turn = 7;
+    checkEnd();
+  }
+}
+draw();
+</script>
+</body>
+</html>
